@@ -20,8 +20,12 @@ I'll try to respond within a few days.
 ## Safety model
 
 - Quotes bind `tool`, a SHA-256 hash of the exact `arguments`, `amount`, `asset`,
-  `payee`, `quote_id`, and `expires_at` via HMAC-SHA256.
-- Receipts are verified with `hmac.compare_digest` before any tool executes.
+  `payee`, `quote_id`, `expires_at`, and (in authenticated mode) `client_id` via
+  HMAC-SHA256. Local binding checks run even when a remote facilitator is used.
+- Receipts are verified with `hmac.compare_digest` before any tool executes; the
+  `PAYMENT-SIGNATURE` header must match the embedded hex signature.
+- Settlement happens before the tool runs; a failed remote `/settle` fails closed
+  and never executes the paid tool.
 - A SQLite `redeemed` table with a primary key on `quote_id` prevents replay.
 - Budget reservations hold funds with a 5-minute TTL, count against the
   per-session cap while active, and verify tool + arguments hash binding before
@@ -33,7 +37,10 @@ I'll try to respond within a few days.
 
 Before using any part of this in a real paid tool gateway:
 
-- replace shared-secret HMAC with real x402 scheme verification / facilitator settlement
+- replace shared-secret HMAC with a real x402 facilitator (`--facilitator remote`)
+  and settle on-chain / through your payment processor
 - use a transactional shared store for nonce redemption and budgets
-- authenticate clients and bind receipts to the payer identity
-- put rate limits, TLS, and egress controls around paid tools
+- authenticate clients and bind receipts to the payer identity (`client-keys` mode
+  keeps `client_id` inside the signed payload, so receipts cannot be transferred)
+- put rate limits, TLS, and egress controls around paid tools; the remote adapter
+  fails closed on HTTP errors, invalid JSON, or timeouts

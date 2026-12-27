@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from gateway.pricing import canonical_json
+
 RESERVATION_TTL_SECONDS = 300
 
 
@@ -32,6 +34,7 @@ class ReservationStore:
             "tool TEXT NOT NULL, "
             "arguments_hash TEXT NOT NULL, "
             "amount TEXT NOT NULL, "
+            "receipt_json TEXT NOT NULL, "
             "status TEXT NOT NULL, "
             "created_at TEXT NOT NULL, "
             "expires_at TEXT NOT NULL)"
@@ -54,11 +57,12 @@ class ReservationStore:
             try:
                 self._conn.execute(
                     "INSERT INTO reservations "
-                    "(reservation_id, quote_id, tool, arguments_hash, amount, status, created_at, expires_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+                    "(reservation_id, quote_id, tool, arguments_hash, amount, receipt_json, "
+                    "status, created_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
                     (rid, str(receipt["quote_id"]), str(receipt["tool"]),
                      str(receipt["arguments_hash"]), str(receipt["amount"]),
-                     self._iso(now), self._iso(expires)),
+                     canonical_json(receipt), self._iso(now), self._iso(expires)),
                 )
                 self._conn.commit()
             except sqlite3.IntegrityError as exc:

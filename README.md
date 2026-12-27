@@ -103,6 +103,49 @@ py -3.14 examples/cross_project_demo.py
 # CROSS-PROJECT DEMO OK (cli-agent -> x402-mcp-gateway -> 42)
 ```
 
+### x402 wire headers over Streamable HTTP
+
+On HTTP the payment handshake also uses the same header format as projects 1–5:
+
+- `PAYMENT-REQUIRED`: base64 JSON with `x402Version: 1`, an `accepts` array
+  (`scheme`, `network`, `maxAmountRequired`, `resource`, `payTo`, `asset`) and the
+  signed gateway quote.
+- `PAYMENT-SIGNATURE`: `<base64 JSON receipt>.<hex signature>` on retry; the gateway
+  injects it into `_meta["x402/receipt"]` before dispatch.
+- `PAYMENT-RESPONSE`: base64 JSON settlement receipt on a successful paid call.
+
+```powershell
+# 1. First tools/call -> 402 + PAYMENT-REQUIRED header
+# 2. Sign it straight from the header:
+py -3.14 main.py pay '<PAYMENT-REQUIRED>' --header
+# 3. Retry tools/call with PAYMENT-SIGNATURE: <printed value>
+```
+
+### Facilitator modes & authenticated payers
+
+Payment verification and settlement are pluggable (`--facilitator`, or `X402_FACILITATOR`):
+
+| Mode | Verification | Use case |
+|------|--------------|----------|
+| `dev` (default) | shared `X402_DEV_SECRET` HMAC | local learning, `cli-agent` demo |
+| `client-keys` | per-client key from `config/clients.json`; quotes and receipts bound to `client_id` | authenticated payers, no cross-client replay |
+| `remote` | `POST /verify` and `POST /settle` to a real facilitator URL (optional Bearer key) | plugging in external x402 infrastructure |
+
+```powershell
+# Authenticated payers (copy config/clients.example.json -> config/clients.json first)
+py -3.14 main.py serve --transport http --facilitator client-keys --clients config/clients.json
+# Client sends X-Client-Id: alice; pays with its own key:
+py -3.14 main.py pay '<PAYMENT-REQUIRED>' --clients config/clients.json --header
+
+# Remote facilitator adapter (hand-rolled httpx calls, no SDK)
+py -3.14 main.py serve --transport http --facilitator remote `
+  --facilitator-url http://127.0.0.1:8080 --facilitator-key <api-key>
+```
+
+In every mode the gateway still enforces local MCP tool/argument/price binding,
+expiry, replay protection, reservations, and the session budget — a remote
+facilitator never gets to bypass those checks.
+
 ## Protocol details
 
 - **MCP**: dual-era negotiation, same as `cli-agent` — modern `2026-07-28`
@@ -112,6 +155,9 @@ py -3.14 examples/cross_project_demo.py
 - **Response formats**: JSON by default; `--sse` emits Streamable HTTP SSE frames
   (`event: message`, `data: <json-rpc>`) when the client sends
   `Accept: text/event-stream`. Notifications always return `202` with an empty body.
+- **x402 headers**: `PAYMENT-REQUIRED` on a 402 quote, `PAYMENT-SIGNATURE` on
+  payment retry (or `X-PAYMENT`), `PAYMENT-RESPONSE` on settlement, and
+  `X-Client-Id` for authenticated payers.
 - **Payment / reservation control**: `params._meta["x402/receipt"]`,
   `x402/reserve`, `x402/settle`, `x402/cancel` — or the equivalent plain
   arguments `_x402_receipt`, `_x402_reserve`, `_x402_settle`, `_x402_cancel` so
@@ -132,6 +178,7 @@ py -3.14 examples/cross_project_demo.py
 ```text
 main.py                   root entry point (delegates to gateway.cli)
 gateway/cli.py            CLI: serve / pay / audit
+gateway/facilitator.py    x402 headers, dev / client-keys / remote facilitators
 gateway/pricing.py        ToolSpec, canonical hashes, quotes, HMAC receipt verification
 gateway/payer.py          dev-mode client-side quote signer
 gateway/ledger.py         SQLite replay store + JSONL audit log
@@ -140,8 +187,9 @@ gateway/tools.py          catalog loader + paid tool implementations
 gateway/server.py         MCP JSON-RPC dispatcher with x402 gate + reservations + budget
 gateway/transport.py      stdio loop + ThreadingHTTPServer Streamable HTTP (JSON / SSE)
 config/tools.json         priced tool catalog
+config/clients.example.json  sample client key registry
 examples/                 cross-project demo with cli-agent
-tests/                    37 unit tests + 3 end-to-end smoke loops
+tests/                    49 unit tests + 4 end-to-end smoke loops
 ```
 
 ## Roadmap
@@ -150,7 +198,7 @@ tests/                    37 unit tests + 3 end-to-end smoke loops
 - [x] Phase 2 — HMAC quotes, binding checks, replay protection, budget, audit
 - [x] Phase 3 — paid demo + allowlisted web tools, dev payer CLI, CI
 - [x] Phase 4 — Streamable HTTP SSE frames, reservations/settle/cancel flow
-- [ ] Phase 5 — real x402 scheme + facilitator adapter, authenticated payers
+- [x] Phase 5 — x402 wire headers, pluggable facilitator adapter, authenticated payers
 
 ## Safety note
 

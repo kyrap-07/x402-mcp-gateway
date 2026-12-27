@@ -205,10 +205,63 @@ def test_sse_and_reservation_loop(tmp: Path) -> None:
                       "reservation_created", "reservation_canceled"]
 
 
+def test_x402_headers_and_authenticated_payer(tmp: Path) -> None:
+    """Full HTTP wire-format loop + authenticated client-keys facilitator."""
+    from gateway.facilitator import ClientKeyFacilitator, decode_payment_required
+
+    clients = {"alice": "alice-key", "bob": "bob-key"}
+    ledger = Ledger(tmp / "headers.db", tmp / "headers.jsonl")
+    gw = Gateway(load_catalog(ROOT / "config" / "tools.json"),
+                 secret=SECRET, ledger=ledger,
+                 facilitator=ClientKeyFacilitator(clients))
+    server = serve_http(gw, "127.0.0.1", 0)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    args = {"numbers": [17, 25]}
+    base_headers = {
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": MODERN_VERSION,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "demo__sum",
+        "X-Client-Id": "alice",
+    }
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "demo__sum", "arguments": args, "_meta": modern_meta()}}
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10) as client:
+            first = client.post("/mcp", json=body, headers=base_headers)
+            assert "PAYMENT-REQUIRED" in first.headers
+            quote = decode_payment_required(first.headers["PAYMENT-REQUIRED"])
+            assert quote["client_id"] == "alice"
+
+            pay = subprocess.run(
+                [sys.executable, "main.py", "pay", first.headers["PAYMENT-REQUIRED"],
+                 "--client-id", "alice", "--client-secret", clients["alice"], "--header"],
+                cwd=ROOT, capture_output=True, text=True, timeout=15,
+            )
+            assert pay.returncode == 0, pay.stderr
+
+            second = client.post(
+                "/mcp", json={**body, "id": 2},
+                headers={**base_headers, "PAYMENT-SIGNATURE": pay.stdout.strip()},
+            )
+            assert second.json()["result"]["content"][0]["text"] == '{"sum": 42}'
+            assert "PAYMENT-RESPONSE" in second.headers
+    finally:
+        server.shutdown()
+        server.server_close()
+        gw.reservations.close()
+        ledger.close()
+    assert gw.ledger.entries()[-1]["payer"] == "alice"
+    assert gw.ledger.entries()[-1]["scheme"] == "client-key"
+
+
 if __name__ == "__main__":
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         test_stdio_loop(Path(d))
         test_http_and_cli_pay_loop(Path(d))
         test_sse_and_reservation_loop(Path(d))
-    print("E2E SMOKE OK (402 quote -> pay -> tool, reserve -> settle/cancel, stdio + HTTP + SSE)")
+        test_x402_headers_and_authenticated_payer(Path(d))
+    print("E2E SMOKE OK (402 quote -> pay -> tool, reserve -> settle/cancel, "
+          "stdio + HTTP + SSE, x402 headers + authenticated payer)")

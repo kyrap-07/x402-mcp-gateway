@@ -1,0 +1,6 @@
+{
+  "clients": {
+    "alice": "alice-dev-key-change-me",
+    "bob": "bob-dev-key-change-me"
+  }
+}

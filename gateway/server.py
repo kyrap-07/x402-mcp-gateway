@@ -6,33 +6,43 @@ Supports both protocol eras:
 
 Every paid tool call follows the same loop:
   1. no receipt  -> return a 402 quote (as an MCP tool error result)
-  2. receipt     -> verify HMAC/expiry/binding + replay + budget, then run the tool
+  2. receipt     -> facilitator verify + replay + budget, then settle + run tool
   3. optional    -> hold a reservation (`x402/reserve`) and later settle or cancel it
+
+Payment schemes are pluggable via a `PaymentFacilitator`: shared-secret dev HMAC,
+per-client keys (authenticated payers), or a remote facilitator over HTTP.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from decimal import Decimal
 from typing import Any
 
+from gateway.facilitator import (
+    DevFacilitator,
+    FacilitatorError,
+    PaymentFacilitator,
+    encode_payment_required,
+    encode_payment_signature,
+)
 from gateway.ledger import Ledger, ReplayError
 from gateway.reservations import ReservationError, ReservationStore
 from gateway.pricing import (
-    PaymentError,
+    canonical_json,
     make_quote,
     parse_amount,
     quote_message,
     resource_hash,
-    verify_receipt,
 )
 from gateway.tools import execute_tool, mcp_tool_definitions
 
 MODERN_VERSION = "2026-07-28"
 LEGACY_VERSION = "2025-06-18"
 META_PREFIX = "io.modelcontextprotocol/"
-SERVER_INFO = {"name": "x402-mcp-gateway", "version": "0.2.0"}
+SERVER_INFO = {"name": "x402-mcp-gateway", "version": "0.3.0"}
 
 
 class RPCError(Exception):
@@ -57,21 +67,30 @@ class Gateway:
         budget: Decimal = Decimal("10"),
         payer: str = "dev-client",
         reservations: ReservationStore | None = None,
+        facilitator: PaymentFacilitator | None = None,
     ) -> None:
         self.specs = specs
         self.secret = secret
         self.ledger = ledger
         self.budget = budget
         self.payer = payer
+        self.facilitator: PaymentFacilitator = facilitator or DevFacilitator(secret)
         self.reservations = reservations or ReservationStore(
             str(ledger.db_path.with_name("reservations.db"))
         )
         self.spent = Decimal("0")
         self._lock = threading.Lock()
 
-    def dispatch(self, message: dict[str, Any], *, headers: dict[str, str] | None = None) -> dict | None:
+    def dispatch(
+        self,
+        message: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+        response_headers: dict[str, str] | None = None,
+    ) -> dict | None:
         """Handle one JSON-RPC message. Returns None for notifications."""
         headers = {k.lower(): v for k, v in (headers or {}).items()}
+        response_headers = response_headers if response_headers is not None else {}
         method = message.get("method", "")
         rid = message.get("id")
         params = message.get("params") or {}
@@ -84,7 +103,7 @@ class Gateway:
 
         try:
             self._check_headers(method, params, headers)
-            result = self._route(method, params, headers)
+            result = self._route(method, params, headers, response_headers)
             return {"jsonrpc": "2.0", "id": rid, "result": result}
         except RPCError as exc:
             error: dict[str, Any] = {"code": exc.code, "message": exc.message}
@@ -101,8 +120,19 @@ class Gateway:
         name_header = headers.get("mcp-name")
         if name_header and params.get("name") and name_header != str(params["name"]):
             raise RPCError(-32020, "Bad Request: Mcp-Name header disagrees with body name")
+        client_header = headers.get("x-client-id")
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        client_meta = meta.get("x402/client_id")
+        if client_header and client_meta and client_header != str(client_meta):
+            raise RPCError(-32020, "Bad Request: X-Client-Id header disagrees with _meta client_id")
 
-    def _route(self, method: str, params: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+    def _route(
+        self,
+        method: str,
+        params: dict[str, Any],
+        headers: dict[str, str],
+        response_headers: dict[str, str],
+    ) -> dict[str, Any]:
         if method == "server/discover":
             meta = params.get("_meta", {})
             if (
@@ -137,7 +167,7 @@ class Gateway:
         if method == "tools/list":
             return {"tools": mcp_tool_definitions(self.specs)}
         if method == "tools/call":
-            return self._call_tool(params)
+            return self._call_tool(params, headers, response_headers)
         raise RPCError(-32601, f"Method not found: {method}")
 
     def _tool_error(self, text: str, **extra: Any) -> dict[str, Any]:
@@ -147,7 +177,12 @@ class Gateway:
             **extra,
         }
 
-    def _call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _call_tool(
+        self,
+        params: dict[str, Any],
+        headers: dict[str, str],
+        response_headers: dict[str, str],
+    ) -> dict[str, Any]:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         if not isinstance(name, str) or name not in self.specs:
@@ -170,13 +205,21 @@ class Gateway:
         cancel_id = control("cancel")
         settle_id = control("settle")
         reserve = bool(control("reserve"))
+        client_id = control("client_id") or headers.get("x-client-id")
         raw_receipt = control("receipt")
         receipt: Any = raw_receipt
         if isinstance(receipt, str):
-            try:
-                receipt = json.loads(receipt)
-            except ValueError:
-                return self._tool_error("invalid x402 receipt JSON")
+            if not receipt.lstrip().startswith("{"):
+                from gateway.facilitator import decode_payment_signature
+                try:
+                    receipt = decode_payment_signature(receipt)
+                except FacilitatorError as exc:
+                    return self._tool_error(str(exc))
+            else:
+                try:
+                    receipt = json.loads(receipt)
+                except ValueError:
+                    return self._tool_error("invalid x402 receipt JSON")
 
         if cancel_id:
             try:
@@ -202,25 +245,36 @@ class Gateway:
             self.reservations.settle(str(settle_id))
             output = self._run_and_record(
                 name, arguments,
+                receipt=json.loads(row["receipt_json"]),
                 amount=row["amount"], asset=spec.asset,
                 payer=self.payer, quote_id=row["quote_id"],
-                reservation_id=settle_id,
+                reservation_id=settle_id, response_headers=response_headers,
             )
             return {
                 "content": [{"type": "text", "text": output["content"][0]["text"]}],
-                "_meta": {"x402/reservation": {**row, "status": "settled"}},
-            } if "error" not in output else output
+                "_meta": {
+                    "x402/reservation": {**row, "status": "settled"},
+                    **output.get("_meta", {}),
+                },
+            } if "isError" not in output else output
 
         if receipt is None:
-            quote = make_quote(spec, arguments, secret=self.secret)
-            self.ledger.record("quote", tool=name, amount=quote["amount"], quote_id=quote["quote_id"])
+            try:
+                quote_secret = self.facilitator.quote_secret(client_id)
+            except FacilitatorError as exc:
+                self.ledger.record("quote_rejected", tool=name, reason=str(exc))
+                return self._tool_error(f"PAYMENT REJECTED: {exc}")
+            quote = make_quote(spec, arguments, secret=quote_secret, client_id=client_id)
+            self.ledger.record("quote", tool=name, amount=quote["amount"],
+                               quote_id=quote["quote_id"], client_id=client_id or "anonymous")
+            response_headers["PAYMENT-REQUIRED"] = encode_payment_required(quote)
             return self._tool_error(quote_message(quote), _meta={"x402/quote": quote})
 
         try:
-            verified = verify_receipt(
-                receipt, spec=spec, arguments=arguments, secret=self.secret
+            verified = self.facilitator.verify(
+                receipt, spec=spec, arguments=arguments, client_id=client_id
             )
-        except PaymentError as exc:
+        except FacilitatorError as exc:
             self.ledger.record("receipt_rejected", tool=name, reason=str(exc))
             return self._tool_error(f"PAYMENT REJECTED: {exc}")
 
@@ -231,7 +285,9 @@ class Gateway:
                 self.ledger.record("budget_exceeded", tool=name, amount=verified["amount"])
                 return self._tool_error("PAYMENT REJECTED: session budget exceeded")
         try:
-            self.ledger.redeem(verified, payer=verified.get("payer", self.payer))
+            self.ledger.redeem(
+                verified, payer=str(verified.get("client_id") or verified.get("payer") or self.payer)
+            )
         except ReplayError as exc:
             self.ledger.record("replay_rejected", tool=name, reason=str(exc))
             return self._tool_error(f"PAYMENT REJECTED: {exc}")
@@ -254,15 +310,26 @@ class Gateway:
 
         return self._run_and_record(
             name, arguments,
+            receipt=verified,
             amount=verified["amount"], asset=verified["asset"],
-            payer=verified.get("payer", self.payer), quote_id=verified["quote_id"],
+            payer=str(verified.get("client_id") or verified.get("payer") or self.payer),
+            quote_id=verified["quote_id"],
+            response_headers=response_headers,
         )
 
     def _run_and_record(
         self, name: str, arguments: dict[str, Any], *,
+        receipt: dict[str, Any],
         amount: str, asset: str, payer: str, quote_id: str,
         reservation_id: str | None = None,
+        response_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        response_headers = response_headers if response_headers is not None else {}
+        try:
+            settlement = self.facilitator.settle(receipt)
+        except FacilitatorError as exc:
+            self.ledger.record("settlement_failed", tool=name, amount=amount, reason=str(exc))
+            return self._tool_error(f"PAYMENT REJECTED: settlement failed: {exc}")
         with self._lock:
             self.spent += Decimal(str(amount))
         try:
@@ -270,6 +337,9 @@ class Gateway:
         except Exception as exc:
             self.ledger.record("tool_error", tool=name, amount=amount, error=str(exc))
             return self._tool_error(f"tool failed: {exc}")
+        response_headers["PAYMENT-RESPONSE"] = base64.b64encode(
+            canonical_json(settlement).encode("utf-8")
+        ).decode("ascii")
         self.ledger.record(
             "tool_paid",
             tool=name,
@@ -277,6 +347,10 @@ class Gateway:
             asset=asset,
             payer=payer,
             quote_id=quote_id,
+            scheme=self.facilitator.scheme,
             **({"reservation_id": reservation_id} if reservation_id else {}),
         )
-        return {"content": [{"type": "text", "text": output}]}
+        return {
+            "content": [{"type": "text", "text": output}],
+            "_meta": {"x402/settlement": settlement},
+        }

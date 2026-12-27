@@ -68,17 +68,25 @@ def resource_hash(tool: str, arguments: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+SIGNING_FIELDS = (
+    "quote_id", "tool", "arguments_hash", "amount",
+    "asset", "payee", "expires_at",
+)
+
+
+def signing_fields(quote: dict[str, Any]) -> set[str]:
+    """Fields that must be signed; includes client_id when the quote is bound to a payer."""
+    fields = set(SIGNING_FIELDS)
+    if quote.get("client_id"):
+        fields.add("client_id")
+    return fields
+
+
 def signing_payload(quote: dict[str, Any]) -> bytes:
     """Fields that the client must sign. Binding prevents price/argument substitution."""
-    fields = [
-        quote["quote_id"],
-        quote["tool"],
-        quote["arguments_hash"],
-        quote["amount"],
-        quote["asset"],
-        quote["payee"],
-        quote["expires_at"],
-    ]
+    fields = [quote[name] for name in SIGNING_FIELDS]
+    if quote.get("client_id"):
+        fields.append(quote["client_id"])
     return "|".join(str(f) for f in fields).encode("utf-8")
 
 
@@ -86,7 +94,13 @@ def sign_quote(quote: dict[str, Any], secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), signing_payload(quote), hashlib.sha256).hexdigest()
 
 
-def make_quote(spec: ToolSpec, arguments: dict[str, Any], *, secret: str) -> dict[str, Any]:
+def make_quote(
+    spec: ToolSpec,
+    arguments: dict[str, Any],
+    *,
+    secret: str,
+    client_id: str | None = None,
+) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     quote: dict[str, Any] = {
         "x402": "1.0",
@@ -101,6 +115,8 @@ def make_quote(spec: ToolSpec, arguments: dict[str, Any], *, secret: str) -> dic
         .isoformat()
         .replace("+00:00", "Z"),
     }
+    if client_id:
+        quote["client_id"] = client_id
     quote["resource"] = quote["arguments_hash"]
     quote["signature"] = sign_quote(quote, secret)
     return quote
@@ -113,7 +129,8 @@ def quote_message(quote: dict[str, Any]) -> str:
         + canonical_json(quote)
         + "\nTo pay in demo mode: x402-mcp-gateway pay '<quote-json>' "
         "then retry the tool call with the returned receipt in "
-        "params._meta['x402/receipt'] or arguments['_x402_receipt']."
+        "params._meta['x402/receipt'], PAYMENT-SIGNATURE header, or "
+        "arguments['_x402_receipt']."
     )
 
 
@@ -124,6 +141,7 @@ def verify_receipt(
     arguments: dict[str, Any],
     secret: str,
     now: float | None = None,
+    client_id: str | None = None,
 ) -> dict[str, Any]:
     """Check signature, expiry, and tool/amount/argument binding.
 
@@ -155,6 +173,8 @@ def verify_receipt(
     current = now if now is not None else time.time()
     if expires.timestamp() < current:
         raise PaymentError("quote expired")
+    if client_id and receipt.get("client_id") != client_id:
+        raise PaymentError("receipt is bound to a different client")
     expected = sign_quote(receipt, secret)
     if not hmac.compare_digest(str(receipt["signature"]), expected):
         raise PaymentError("invalid HMAC signature")

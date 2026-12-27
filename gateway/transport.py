@@ -6,13 +6,45 @@ import json
 import secrets
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, BinaryIO, TextIO
+from typing import Any, BinaryIO
 
 from gateway.server import Gateway, MODERN_VERSION
 
 
+def _inject_x402_headers(raw: bytes, headers: dict[str, str]) -> bytes:
+    """Map x402 HTTP headers onto the JSON-RPC params for one request."""
+    lower = {k.lower(): v for k, v in headers.items()}
+    sig = lower.get("payment-signature") or lower.get("x-payment")
+    client = lower.get("x-client-id")
+    if not sig and not client:
+        return raw
+    try:
+        message = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return raw
+    if not isinstance(message, dict):
+        return raw
+    params = message.get("params")
+    if not isinstance(params, dict):
+        params = {}
+        message["params"] = params
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        params["_meta"] = meta
+    if sig and "x402/receipt" not in meta:
+        meta["x402/receipt"] = sig
+    if client and "x402/client_id" not in meta:
+        meta["x402/client_id"] = client
+    return json.dumps(message, ensure_ascii=False).encode("utf-8")
+
+
 def handle_line(
-    gateway: Gateway, raw: bytes, *, headers: dict[str, str] | None = None
+    gateway: Gateway,
+    raw: bytes,
+    *,
+    headers: dict[str, str] | None = None,
+    response_headers: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     try:
         message = json.loads(raw.decode("utf-8"))
@@ -20,7 +52,7 @@ def handle_line(
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
     if not isinstance(message, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
-    return gateway.dispatch(message, headers=headers)
+    return gateway.dispatch(message, headers=headers, response_headers=response_headers)
 
 
 def serve_stdio(gateway: Gateway, stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -> None:
@@ -46,7 +78,10 @@ def make_http_handler(gateway: Gateway, *, sse: bool = False) -> type[BaseHTTPRe
         def log_message(self, format: str, *args: Any) -> None:
             print(f"[http] {self.address_string()} {format % args}", file=sys.stderr)
 
-        def _send(self, status: int, body: dict[str, Any], *, allow_sse: bool = False) -> None:
+        def _send(
+            self, status: int, body: dict[str, Any], *,
+            allow_sse: bool = False, extra_headers: dict[str, str] | None = None,
+        ) -> None:
             text = json.dumps(body, ensure_ascii=False)
             use_sse = (
                 allow_sse
@@ -65,6 +100,8 @@ def make_http_handler(gateway: Gateway, *, sse: bool = False) -> type[BaseHTTPRe
             self.send_header("Mcp-Session-Id", session_id)
             if use_sse:
                 self.send_header("Cache-Control", "no-cache")
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -84,18 +121,24 @@ def make_http_handler(gateway: Gateway, *, sse: bool = False) -> type[BaseHTTPRe
             if self.path.split("?")[0] != "/mcp":
                 self._send_json(404, {"error": "not found"})
                 return
-            response = handle_line(gateway, raw, headers=dict(self.headers))
+            incoming = dict(self.headers)
+            raw = _inject_x402_headers(raw, incoming)
+            response_headers: dict[str, str] = {}
+            response = handle_line(
+                gateway, raw, headers=incoming, response_headers=response_headers
+            )
             if response is None:
                 self.send_response(202)
                 self.send_header("Mcp-Session-Id", session_id)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self._send(200, response, allow_sse=True)
+            self._send(200, response, allow_sse=True, extra_headers=response_headers)
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path.split("?")[0] == "/health":
-                self._send_json(200, {"status": "ok", "service": "x402-mcp-gateway"})
+                self._send_json(200, {"status": "ok", "service": "x402-mcp-gateway",
+                                      "scheme": gateway.facilitator.scheme})
                 return
             self._send_json(405, {"error": "use POST /mcp for JSON-RPC"})
 

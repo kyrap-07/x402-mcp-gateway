@@ -28,3 +28,19 @@ All notable changes to this project are documented here.
 - Reservation control keys also work as plain tool arguments
   (`_x402_reserve`, `_x402_settle`, `_x402_cancel`)
 - 37 unit tests and 3 end-to-end smoke loops (stdio, HTTP + CLI payer, SSE + reservations)
+
+## [0.3.0] - 2026-12-27
+
+### Added
+- x402 wire headers on Streamable HTTP: `PAYMENT-REQUIRED` (base64 `x402Version: 1`
+  requirements + quote) on 402 tool results, `PAYMENT-SIGNATURE`
+  (`<base64 receipt>.<hex signature>`) on retry, and `PAYMENT-RESPONSE` on settlement
+- Pluggable `PaymentFacilitator` abstraction (`gateway/facilitator.py`) with three modes:
+  `dev` (shared HMAC secret), `client-keys` (authenticated payers, each with its own
+  key and `client_id`-bound quotes/receipts), and `remote` (hand-rolled HTTP `POST`
+  to `/verify` and `/settle` with optional Bearer API key, fail-closed)
+- `X-Client-Id` header / `x402/client_id` meta binding, with header-vs-body mismatch checks
+- `--facilitator`, `--clients`, `--facilitator-url`, `--facilitator-key` serve options;
+  `pay` accepts a `PAYMENT-REQUIRED` header directly and supports `--client-id`,
+  `--client-secret`, `--clients`, `--header`
+- `config/clients.example.json`, 12 new tests, 4th end-to-end smoke loop (headers + authenticated payer)
