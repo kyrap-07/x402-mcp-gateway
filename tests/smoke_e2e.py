@@ -128,10 +128,81 @@ def test_http_and_cli_pay_loop(tmp: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+        gw.reservations.close()
         ledger.close()
 
     events = [json.loads(l)["event"] for l in (tmp / "http.jsonl").read_text(encoding="utf-8").splitlines()]
     assert events == ["quote", "tool_paid"]
+
+
+def test_sse_and_reservation_loop(tmp: Path) -> None:
+    ledger = Ledger(tmp / "sse.db", tmp / "sse.jsonl")
+    gw = Gateway(load_catalog(ROOT / "config" / "tools.json"),
+                 secret=SECRET, ledger=ledger, budget=Decimal("10"))
+    server = serve_http(gw, "127.0.0.1", 0, sse=True)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def rpc(rid: int, method: str, params: dict, name: str | None = None) -> dict:
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": MODERN_VERSION,
+            "Mcp-Method": method,
+        }
+        if name:
+            headers["Mcp-Name"] = name
+        resp = httpx.post(
+            f"http://127.0.0.1:{port}/mcp",
+            json={"jsonrpc": "2.0", "id": rid, "method": method,
+                  "params": {**params, "_meta": {**modern_meta(), **params.get("_meta", {})}}},
+            headers=headers, timeout=10,
+        )
+        assert "text/event-stream" in resp.headers["content-type"]
+        lines = resp.text.splitlines()
+        assert lines[0] == "event: message"
+        return json.loads(lines[1][len("data: "):])
+
+    try:
+        args = {"numbers": [17, 25]}
+        quote = extract_quote(rpc(1, "tools/call", {"name": "demo__sum", "arguments": args}, "demo__sum")["result"])
+        receipt = pay_quote(quote, secret=SECRET)
+
+        held = rpc(2, "tools/call", {
+            "name": "demo__sum", "arguments": args,
+            "_meta": {"x402/receipt": receipt, "x402/reserve": True},
+        }, "demo__sum")["result"]
+        rid = held["_meta"]["x402/reservation"]["reservation_id"]
+        assert gw.reservations.reserved_total() == Decimal("0.0025")
+
+        settled = rpc(3, "tools/call", {
+            "name": "demo__sum", "arguments": args,
+            "_meta": {"x402/settle": rid},
+        }, "demo__sum")["result"]
+        assert settled["content"][0]["text"] == '{"sum": 42}'
+
+        # Cancel path: hold another receipt, then release the budget.
+        args2 = {"text": "cancel"}
+        quote2 = extract_quote(rpc(4, "tools/call", {"name": "demo__echo", "arguments": args2}, "demo__echo")["result"])
+        held2 = rpc(5, "tools/call", {
+            "name": "demo__echo", "arguments": args2,
+            "_meta": {"x402/receipt": pay_quote(quote2, secret=SECRET), "x402/reserve": True},
+        }, "demo__echo")["result"]
+        rid2 = held2["_meta"]["x402/reservation"]["reservation_id"]
+        canceled = rpc(6, "tools/call", {
+            "name": "demo__echo", "arguments": args2,
+            "_meta": {"x402/cancel": rid2},
+        }, "demo__echo")["result"]
+        assert "canceled" in canceled["content"][0]["text"]
+        assert gw.reservations.reserved_total() == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        gw.reservations.close()
+        ledger.close()
+
+    events = [json.loads(l)["event"] for l in (tmp / "sse.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert events == ["quote", "reservation_created", "tool_paid", "quote",
+                      "reservation_created", "reservation_canceled"]
 
 
 if __name__ == "__main__":
@@ -139,4 +210,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         test_stdio_loop(Path(d))
         test_http_and_cli_pay_loop(Path(d))
-    print("E2E SMOKE OK (402 quote -> pay -> verified tool call over stdio + HTTP)")
+        test_sse_and_reservation_loop(Path(d))
+    print("E2E SMOKE OK (402 quote -> pay -> tool, reserve -> settle/cancel, stdio + HTTP + SSE)")

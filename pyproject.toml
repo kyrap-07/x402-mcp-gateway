@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "x402-mcp-gateway"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pay-per-tool MCP server with x402-style quotes, HMAC receipts, replay protection, and audit logs"
 readme = "README.md"
 requires-python = ">=3.14"

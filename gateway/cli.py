@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
 
     serve = sub.add_parser("serve", help="start the MCP server")
     serve.add_argument("--transport", choices=["stdio", "http"], default="stdio")
+    serve.add_argument("--sse", action="store_true", help="respond with SSE frames on POST /mcp")
     serve.add_argument("--host", default=os.getenv("HOST", "127.0.0.1"))
     serve.add_argument("--port", type=int, default=int(os.getenv("PORT", "3002")))
     serve.add_argument("--tools", default="config/tools.json")
@@ -65,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.transport == "stdio":
                 serve_stdio(gateway)
             else:
-                server = serve_http(gateway, args.host, args.port)
+                server = serve_http(gateway, args.host, args.port, sse=args.sse)
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:
@@ -73,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     server.server_close()
                     gateway.ledger.close()
+                    gateway.reservations.close()
             return 0
 
         if args.command == "pay":

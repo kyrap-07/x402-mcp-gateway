@@ -7,20 +7,24 @@ Supports both protocol eras:
 Every paid tool call follows the same loop:
   1. no receipt  -> return a 402 quote (as an MCP tool error result)
   2. receipt     -> verify HMAC/expiry/binding + replay + budget, then run the tool
+  3. optional    -> hold a reservation (`x402/reserve`) and later settle or cancel it
 """
 
 from __future__ import annotations
 
+import json
 import threading
 from decimal import Decimal
 from typing import Any
 
 from gateway.ledger import Ledger, ReplayError
+from gateway.reservations import ReservationError, ReservationStore
 from gateway.pricing import (
     PaymentError,
     make_quote,
     parse_amount,
     quote_message,
+    resource_hash,
     verify_receipt,
 )
 from gateway.tools import execute_tool, mcp_tool_definitions
@@ -28,7 +32,7 @@ from gateway.tools import execute_tool, mcp_tool_definitions
 MODERN_VERSION = "2026-07-28"
 LEGACY_VERSION = "2025-06-18"
 META_PREFIX = "io.modelcontextprotocol/"
-SERVER_INFO = {"name": "x402-mcp-gateway", "version": "0.1.0"}
+SERVER_INFO = {"name": "x402-mcp-gateway", "version": "0.2.0"}
 
 
 class RPCError(Exception):
@@ -52,12 +56,16 @@ class Gateway:
         ledger: Ledger,
         budget: Decimal = Decimal("10"),
         payer: str = "dev-client",
+        reservations: ReservationStore | None = None,
     ) -> None:
         self.specs = specs
         self.secret = secret
         self.ledger = ledger
         self.budget = budget
         self.payer = payer
+        self.reservations = reservations or ReservationStore(
+            str(ledger.db_path.with_name("reservations.db"))
+        )
         self.spent = Decimal("0")
         self._lock = threading.Lock()
 
@@ -149,17 +157,59 @@ class Gateway:
 
         spec = self.specs[name]
         params_meta = params.get("_meta") or {}
-        receipt = params_meta.get("x402/receipt") if isinstance(params_meta, dict) else None
-        if receipt is None and "_x402_receipt" in arguments:
-            raw = arguments.pop("_x402_receipt")
-            if isinstance(raw, str):
-                import json
-                try:
-                    receipt = json.loads(raw)
-                except ValueError:
-                    return self._tool_error("invalid x402 receipt JSON")
-            else:
-                receipt = raw
+        if not isinstance(params_meta, dict):
+            params_meta = {}
+
+        def control(key: str) -> Any:
+            value = params_meta.get(f"x402/{key}")
+            arg_key = f"_x402_{key}"
+            if value is None and arg_key in arguments:
+                value = arguments.pop(arg_key)
+            return value
+
+        cancel_id = control("cancel")
+        settle_id = control("settle")
+        reserve = bool(control("reserve"))
+        raw_receipt = control("receipt")
+        receipt: Any = raw_receipt
+        if isinstance(receipt, str):
+            try:
+                receipt = json.loads(receipt)
+            except ValueError:
+                return self._tool_error("invalid x402 receipt JSON")
+
+        if cancel_id:
+            try:
+                row = self.reservations.cancel(str(cancel_id))
+            except ReservationError as exc:
+                return self._tool_error(f"RESERVATION ERROR: {exc}")
+            self.ledger.record("reservation_canceled", tool=row["tool"], amount=row["amount"],
+                               reservation_id=cancel_id)
+            return {
+                "content": [{"type": "text", "text": f"Reservation {cancel_id} canceled; budget released."}],
+                "_meta": {"x402/reservation": {**row, "status": "canceled"}},
+            }
+
+        if settle_id:
+            try:
+                row = self.reservations.get_active(str(settle_id))
+            except ReservationError as exc:
+                return self._tool_error(f"RESERVATION ERROR: {exc}")
+            # Check binding before consuming the reservation, so a bad settle
+            # attempt cannot burn the held budget.
+            if row["tool"] != name or row["arguments_hash"] != resource_hash(name, arguments):
+                return self._tool_error("RESERVATION ERROR: bound to a different tool or arguments")
+            self.reservations.settle(str(settle_id))
+            output = self._run_and_record(
+                name, arguments,
+                amount=row["amount"], asset=spec.asset,
+                payer=self.payer, quote_id=row["quote_id"],
+                reservation_id=settle_id,
+            )
+            return {
+                "content": [{"type": "text", "text": output["content"][0]["text"]}],
+                "_meta": {"x402/reservation": {**row, "status": "settled"}},
+            } if "error" not in output else output
 
         if receipt is None:
             quote = make_quote(spec, arguments, secret=self.secret)
@@ -176,29 +226,57 @@ class Gateway:
 
         amount = parse_amount(verified["amount"])
         with self._lock:
-            if self.spent + amount > self.budget:
+            available = self.budget - self.spent - self.reservations.reserved_total()
+            if available < amount:
                 self.ledger.record("budget_exceeded", tool=name, amount=verified["amount"])
                 return self._tool_error("PAYMENT REJECTED: session budget exceeded")
-            self.spent += amount
         try:
             self.ledger.redeem(verified, payer=verified.get("payer", self.payer))
         except ReplayError as exc:
-            with self._lock:
-                self.spent -= amount
             self.ledger.record("replay_rejected", tool=name, reason=str(exc))
             return self._tool_error(f"PAYMENT REJECTED: {exc}")
 
+        if reserve:
+            try:
+                reservation = self.reservations.create(verified)
+            except ReservationError as exc:
+                self.ledger.record("reservation_rejected", tool=name, reason=str(exc))
+                return self._tool_error(f"PAYMENT REJECTED: {exc}")
+            self.ledger.record("reservation_created", tool=name, amount=verified["amount"],
+                               quote_id=verified["quote_id"], reservation_id=reservation["reservation_id"])
+            return {
+                "content": [{"type": "text", "text":
+                    f"RESERVATION HELD: {reservation['reservation_id']} for {verified['amount']} {verified['asset']}. "
+                    "Retry the same tool call with _meta['x402/settle'] (or arguments['_x402_settle']) "
+                    "to execute, or 'x402/cancel' to release the budget."}],
+                "_meta": {"x402/reservation": reservation},
+            }
+
+        return self._run_and_record(
+            name, arguments,
+            amount=verified["amount"], asset=verified["asset"],
+            payer=verified.get("payer", self.payer), quote_id=verified["quote_id"],
+        )
+
+    def _run_and_record(
+        self, name: str, arguments: dict[str, Any], *,
+        amount: str, asset: str, payer: str, quote_id: str,
+        reservation_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.spent += Decimal(str(amount))
         try:
             output = execute_tool(name, arguments)
         except Exception as exc:
-            self.ledger.record("tool_error", tool=name, amount=verified["amount"], error=str(exc))
+            self.ledger.record("tool_error", tool=name, amount=amount, error=str(exc))
             return self._tool_error(f"tool failed: {exc}")
         self.ledger.record(
             "tool_paid",
             tool=name,
-            amount=verified["amount"],
-            asset=verified["asset"],
-            payer=verified.get("payer", self.payer),
-            quote_id=verified["quote_id"],
+            amount=amount,
+            asset=asset,
+            payer=payer,
+            quote_id=quote_id,
+            **({"reservation_id": reservation_id} if reservation_id else {}),
         )
         return {"content": [{"type": "text", "text": output}]}

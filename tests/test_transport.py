@@ -87,3 +87,30 @@ def test_http_transport_modern_and_legacy(gateway):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_http_sse_frames(gateway):
+    server = serve_http(gateway, "127.0.0.1", 0, sse=True)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10) as client:
+            resp = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 9, "method": "ping"},
+                headers={"Accept": "application/json, text/event-stream", "Mcp-Method": "ping"},
+            )
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers["content-type"]
+            assert resp.headers["cache-control"] == "no-cache"
+            lines = resp.text.splitlines()
+            assert lines[0] == "event: message"
+            assert json.loads(lines[1][len("data: "):]) == {"jsonrpc": "2.0", "id": 9, "result": {}}
+
+            # Without Accept: text/event-stream, the same server replies JSON.
+            plain = client.post("/mcp", json={"jsonrpc": "2.0", "id": 10, "method": "ping"})
+            assert "application/json" in plain.headers["content-type"]
+            assert plain.json()["id"] == 10
+    finally:
+        server.shutdown()
+        server.server_close()

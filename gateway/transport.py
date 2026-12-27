@@ -37,7 +37,7 @@ def serve_stdio(gateway: Gateway, stdin: BinaryIO | None = None, stdout: BinaryI
         writer.flush()
 
 
-def make_http_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
+def make_http_handler(gateway: Gateway, *, sse: bool = False) -> type[BaseHTTPRequestHandler]:
     session_id = secrets.token_hex(12)
 
     class Handler(BaseHTTPRequestHandler):
@@ -46,15 +46,31 @@ def make_http_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:
             print(f"[http] {self.address_string()} {format % args}", file=sys.stderr)
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
-            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        def _send(self, status: int, body: dict[str, Any], *, allow_sse: bool = False) -> None:
+            text = json.dumps(body, ensure_ascii=False)
+            use_sse = (
+                allow_sse
+                and sse
+                and "text/event-stream" in self.headers.get("Accept", "")
+            )
+            if use_sse:
+                raw = (f"event: message\ndata: {text}\n\n").encode("utf-8")
+                content_type = "text/event-stream"
+            else:
+                raw = text.encode("utf-8")
+                content_type = "application/json"
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("MCP-Protocol-Version", MODERN_VERSION)
             self.send_header("Mcp-Session-Id", session_id)
+            if use_sse:
+                self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            self._send(status, body)
 
         def do_POST(self) -> None:  # noqa: N802
             # Always drain the body before responding, even on 404, so HTTP/1.1
@@ -75,7 +91,7 @@ def make_http_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self._send_json(200, response)
+            self._send(200, response, allow_sse=True)
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path.split("?")[0] == "/health":
@@ -86,8 +102,11 @@ def make_http_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve_http(gateway: Gateway, host: str = "127.0.0.1", port: int = 3002) -> ThreadingHTTPServer:
-    """Serve Streamable HTTP (JSON responses) on POST /mcp."""
-    server = ThreadingHTTPServer((host, port), make_http_handler(gateway))
-    print(f"x402-mcp-gateway listening on http://{host}:{port}/mcp", file=sys.stderr)
+def serve_http(
+    gateway: Gateway, host: str = "127.0.0.1", port: int = 3002, *, sse: bool = False
+) -> ThreadingHTTPServer:
+    """Serve Streamable HTTP on POST /mcp (JSON, or SSE frames when sse=True)."""
+    server = ThreadingHTTPServer((host, port), make_http_handler(gateway, sse=sse))
+    mode = "SSE" if sse else "JSON"
+    print(f"x402-mcp-gateway listening on http://{host}:{port}/mcp ({mode})", file=sys.stderr)
     return server

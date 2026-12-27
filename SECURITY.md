@@ -23,6 +23,9 @@ I'll try to respond within a few days.
   `payee`, `quote_id`, and `expires_at` via HMAC-SHA256.
 - Receipts are verified with `hmac.compare_digest` before any tool executes.
 - A SQLite `redeemed` table with a primary key on `quote_id` prevents replay.
+- Budget reservations hold funds with a 5-minute TTL, count against the
+  per-session cap while active, and verify tool + arguments hash binding before
+  settling. Hold accounting uses `Decimal` sums rather than floating point.
 - A per-session budget caps total paid spend; `web__fetch` only allows an
   explicit host allowlist over HTTPS (no redirects).
 
