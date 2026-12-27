@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "x402-mcp-gateway"
+version = "0.1.0"
+description = "Pay-per-tool MCP server with x402-style quotes, HMAC receipts, replay protection, and audit logs"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.28",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9.0"]
+
+[project.scripts]
+x402-mcp-gateway = "gateway.cli:main"
+
+[tool.setuptools]
+packages = ["gateway"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

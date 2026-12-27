@@ -1,0 +1,50 @@
+{
+  "tools": [
+    {
+      "name": "demo__echo",
+      "description": "Echo back the given text (paid demo tool).",
+      "price": "0.001",
+      "input_schema": {
+        "type": "object",
+        "properties": {"text": {"type": "string", "description": "Text to echo"}},
+        "required": ["text"]
+      }
+    },
+    {
+      "name": "demo__sum",
+      "description": "Sum a list of numbers (paid demo tool).",
+      "price": "0.0025",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "numbers": {
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Numbers to add"
+          }
+        },
+        "required": ["numbers"]
+      }
+    },
+    {
+      "name": "demo__uppercase",
+      "description": "Convert text to uppercase (paid demo tool).",
+      "price": "0.0015",
+      "input_schema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"]
+      }
+    },
+    {
+      "name": "web__fetch",
+      "description": "Fetch an allowlisted HTTPS URL and return its body (paid API tool).",
+      "price": "0.01",
+      "input_schema": {
+        "type": "object",
+        "properties": {"url": {"type": "string", "format": "uri"}},
+        "required": ["url"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+"""Raw transports for the MCP gateway: newline-delimited stdio and Streamable HTTP."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, BinaryIO, TextIO
+
+from gateway.server import Gateway, MODERN_VERSION
+
+
+def handle_line(
+    gateway: Gateway, raw: bytes, *, headers: dict[str, str] | None = None
+) -> dict[str, Any] | None:
+    try:
+        message = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+    if not isinstance(message, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    return gateway.dispatch(message, headers=headers)
+
+
+def serve_stdio(gateway: Gateway, stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -> None:
+    """Serve MCP JSON-RPC messages, one per line, over stdin/stdout."""
+    reader = stdin or sys.stdin.buffer
+    writer = stdout or sys.stdout.buffer
+    for line in reader:
+        if not line.strip():
+            continue
+        response = handle_line(gateway, line)
+        if response is None:
+            continue
+        writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+        writer.flush()
+
+
+def make_http_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
+    session_id = secrets.token_hex(12)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            print(f"[http] {self.address_string()} {format % args}", file=sys.stderr)
+
+        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("MCP-Protocol-Version", MODERN_VERSION)
+            self.send_header("Mcp-Session-Id", session_id)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            # Always drain the body before responding, even on 404, so HTTP/1.1
+            # keep-alive cannot parse leftover bytes as the next request line.
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            if self.path.split("?")[0] != "/mcp":
+                self._send_json(404, {"error": "not found"})
+                return
+            response = handle_line(gateway, raw, headers=dict(self.headers))
+            if response is None:
+                self.send_response(202)
+                self.send_header("Mcp-Session-Id", session_id)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, response)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.split("?")[0] == "/health":
+                self._send_json(200, {"status": "ok", "service": "x402-mcp-gateway"})
+                return
+            self._send_json(405, {"error": "use POST /mcp for JSON-RPC"})
+
+    return Handler
+
+
+def serve_http(gateway: Gateway, host: str = "127.0.0.1", port: int = 3002) -> ThreadingHTTPServer:
+    """Serve Streamable HTTP (JSON responses) on POST /mcp."""
+    server = ThreadingHTTPServer((host, port), make_http_handler(gateway))
+    print(f"x402-mcp-gateway listening on http://{host}:{port}/mcp", file=sys.stderr)
+    return server
